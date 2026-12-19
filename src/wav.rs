@@ -356,6 +356,7 @@ pub(crate) fn copy_exact(
     mut dest: impl Write,
     mut bytes: u64,
     cancel: &AtomicBool,
+    mut copied: impl FnMut(u64),
 ) -> Result<()> {
     let mut buffer = vec![0; 256 * 1024];
     while bytes != 0 {
@@ -367,6 +368,7 @@ pub(crate) fn copy_exact(
         dest.write_all(&buffer[..block])
             .map_err(|e| Error::io("PCMデータを書き込めません。", e))?;
         bytes -= block as u64;
+        copied(block as u64);
     }
     Ok(())
 }

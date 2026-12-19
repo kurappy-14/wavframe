@@ -118,6 +118,34 @@ fn reordered_same_format_is_byte_exact_and_overwrite_choices_keep_the_old_file()
 }
 
 #[test]
+fn merging_reports_progress_as_pcm_is_written() {
+    let root = fixture();
+    let a = root.path().join("a.wav");
+    let b = root.path().join("b.wav");
+    let pcm = vec![128; 512 * 1024];
+    for path in [&a, &b] {
+        wave(path, 48000, 8, 1, false, &pcm);
+    }
+    let req = request(Mode::Merge, vec![a, b], root.path());
+    let mut fractions = Vec::new();
+    let report = job::run(
+        req,
+        &AtomicBool::new(false),
+        |progress| {
+            fractions.push(progress.fraction());
+        },
+        no_question,
+    )
+    .unwrap();
+    succeeded(&report, 1);
+    assert!(fractions.windows(2).all(|pair| pair[0] <= pair[1]));
+    assert!(fractions
+        .iter()
+        .any(|&fraction| (0.0..0.5).contains(&fraction) && fraction > 0.0));
+    assert_eq!(fractions.last(), Some(&0.99));
+}
+
+#[test]
 fn overwrite_of_an_input_hardlink_is_refused() {
     let root = fixture();
     let a = root.path().join("a.wav");
@@ -431,7 +459,19 @@ fn video_batch_preserves_16_and_24_bit_pcm_and_pads_png_and_jpeg() {
         let mut req = request(Mode::Batch, vec![a.clone(), b.clone()], root.path());
         req.image = Some(picture);
         req.container = container;
-        succeeded(&run(req, no_question), 2);
+        let mut encoding_reported = false;
+        let report = job::run(
+            req,
+            &AtomicBool::new(false),
+            |progress| {
+                encoding_reported |=
+                    (0.0..0.91).contains(&progress.item_fraction) && progress.item_fraction > 0.0
+            },
+            no_question,
+        )
+        .unwrap();
+        succeeded(&report, 2);
+        assert!(encoding_reported, "FFmpeg should report encoded frames");
         let output_a = a.with_extension(extension);
         let output_b = b.with_extension(extension);
         assert_eq!(extract_pcm(&output_a, 16), first);

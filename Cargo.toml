@@ -1,12 +1,13 @@
 [package]
 name = "wavframe"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 license = "MIT"
 description = "WAVを連結し、静止画とWAVから非圧縮PCM音声の動画を作る、Rust製Windows GUI。"
 
 [dependencies]
 eframe = { version = "0.31", default-features = false, features = ["default_fonts", "glow", "x11", "wayland"] }
+image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
 rfd = "0.15"
 same-file = "1.0"
 serde = { version = "1.0", features = ["derive"] }

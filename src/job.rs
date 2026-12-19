@@ -95,6 +95,13 @@ pub struct Progress {
     pub current: PathBuf,
     pub completed: usize,
     pub total: usize,
+    pub item_fraction: f32,
+}
+
+impl Progress {
+    pub fn fraction(&self) -> f32 {
+        (self.completed as f32 + self.item_fraction) / self.total as f32
+    }
 }
 
 pub enum Outcome {
@@ -215,6 +222,7 @@ fn run_inner(
             current: image.clone(),
             completed: 0,
             total,
+            item_fraction: 0.0,
         });
         let tools = Tools::discover()?;
         tools.video_capability(request.container, cancel)?;
@@ -225,11 +233,15 @@ fn run_inner(
                 .folder
                 .join(path.file_name().expect("WAV file name"))
                 .with_extension(request.container.extension());
-            progress(Progress {
-                current: path.clone(),
-                completed: index,
-                total,
-            });
+            let mut item_progress = |item_fraction| {
+                progress(Progress {
+                    current: path.clone(),
+                    completed: index,
+                    total,
+                    item_fraction,
+                })
+            };
+            item_progress(0.0);
             let item = Task {
                 output,
                 input: Some(path.clone()),
@@ -238,7 +250,14 @@ fn run_inner(
             };
             if !item.run(report, decide, |staged| {
                 let wave = Wave::open(path, cancel)?;
-                tools.video(&wave, image, request.container, staged.path(), cancel)
+                tools.video(
+                    &wave,
+                    image,
+                    request.container,
+                    staged.path(),
+                    cancel,
+                    item_progress,
+                )
             }) {
                 break;
             }
@@ -252,6 +271,7 @@ fn run_inner(
             current: path.clone(),
             completed: 0,
             total,
+            item_fraction: 0.0,
         });
         waves.push(Wave::open(path, cancel)?);
     }
@@ -288,11 +308,12 @@ fn run_inner(
             staged.as_file_mut(),
             &request.folder,
             cancel,
-            |path| {
+            |path, item_fraction| {
                 progress(Progress {
                     current: path.to_owned(),
                     completed: 0,
                     total,
+                    item_fraction,
                 });
             },
         )

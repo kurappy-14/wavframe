@@ -1,10 +1,11 @@
 use crate::{Error, Result};
 use std::env;
 use std::ffi::OsString;
-use std::io::{self, Read};
+use std::io::{self, BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::process::{ChildStdout, Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
@@ -53,6 +54,61 @@ pub(crate) fn run(
     context: &str,
     cancel: &AtomicBool,
 ) -> Result<Vec<u8>> {
+    run_child(
+        exe,
+        args,
+        context,
+        cancel,
+        |stdout| read_limited(stdout, 2 * 1024 * 1024),
+        || {},
+    )
+}
+
+pub(crate) fn run_with_progress(
+    exe: &Path,
+    args: &[OsString],
+    context: &str,
+    cancel: &AtomicBool,
+    field: &'static str,
+    mut progress: impl FnMut(u64),
+) -> Result<()> {
+    let latest = Arc::new(AtomicU64::new(0));
+    let reader_latest = Arc::clone(&latest);
+    let mut previous = 0;
+    run_child(
+        exe,
+        args,
+        context,
+        cancel,
+        move |stdout| {
+            for line in BufReader::new(stdout).lines() {
+                if let Some(count) = line?
+                    .strip_prefix(field)
+                    .and_then(|n| n.trim().parse().ok())
+                {
+                    reader_latest.fetch_max(count, Ordering::Relaxed);
+                }
+            }
+            Ok(())
+        },
+        || {
+            let count = latest.load(Ordering::Relaxed);
+            if count != previous {
+                progress(count);
+                previous = count;
+            }
+        },
+    )
+}
+
+fn run_child<T: Send + 'static>(
+    exe: &Path,
+    args: &[OsString],
+    context: &str,
+    cancel: &AtomicBool,
+    read_stdout: impl FnOnce(ChildStdout) -> io::Result<T> + Send + 'static,
+    mut tick: impl FnMut(),
+) -> Result<T> {
     check_cancel(cancel)?;
     let mut command = Command::new(exe);
     command
@@ -73,13 +129,14 @@ pub(crate) fn run(
     })?;
     let stdout = child.stdout.take().expect("piped stdout");
     let stderr = child.stderr.take().expect("piped stderr");
-    let stdout = thread::spawn(move || read_limited(stdout, 2 * 1024 * 1024));
+    let stdout = thread::spawn(move || read_stdout(stdout));
     let stderr = thread::spawn(move || read_limited(stderr, 128 * 1024));
     let status = loop {
         if cancel.load(Ordering::Relaxed) {
             let _ = child.kill();
             break child.wait();
         }
+        tick();
         match child.try_wait() {
             Ok(None) => thread::sleep(Duration::from_millis(25)),
             Ok(Some(status)) => break Ok(status),
@@ -93,6 +150,7 @@ pub(crate) fn run(
     let stdout = stdout.join().expect("stdout reader");
     let stderr = stderr.join().expect("stderr reader");
     check_cancel(cancel)?;
+    tick();
     let status = status.map_err(|e| Error::io(context, e))?;
     let stderr = stderr.map_err(|e| Error::io(context, e))?;
     if !status.success() {

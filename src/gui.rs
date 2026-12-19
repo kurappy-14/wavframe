@@ -1,4 +1,7 @@
-use eframe::egui::{self, Button, Context, Id, Modal, RichText, ScrollArea, Ui, ViewportCommand};
+use crate::preview::Preview;
+use eframe::egui::{
+    self, Button, Context, Id, Modal, RichText, ScrollArea, Sense, Ui, ViewportCommand,
+};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
@@ -37,6 +40,8 @@ enum Message {
     Ask(Question, mpsc::Sender<Decision>),
     Finished(Result<Report, Error>),
 }
+
+struct WavDrag(usize);
 
 struct Worker {
     messages: mpsc::Receiver<Message>,
@@ -106,6 +111,7 @@ pub struct App {
     waves: Vec<PathBuf>,
     selected: Option<usize>,
     image: Option<PathBuf>,
+    preview: Preview,
     output_folder: String,
     folder_initialized: bool,
     notices: Vec<String>,
@@ -137,7 +143,10 @@ impl App {
             }
         }
         match images.len() {
-            1 => self.image = images.pop(),
+            1 => {
+                self.image = images.pop();
+                self.preview.set_path(self.image.as_deref());
+            }
             n if n > 1 => self
                 .notices
                 .push("画像は1枚ずつ追加してください。現在の画像はそのままです。".into()),
@@ -243,29 +252,19 @@ impl App {
                     self.selected = None;
                 }
             }
+            if ui
+                .add_enabled(!self.waves.is_empty(), Button::new("WAV一覧をすべて削除"))
+                .on_hover_text("一覧から取り除きます。元のWAVファイルは削除しません。")
+                .clicked()
+            {
+                self.waves.clear();
+                self.selected = None;
+            }
         });
-        egui::Frame::group(ui.style()).show(ui, |ui| {
-            ScrollArea::vertical()
-                .id_salt("waves")
-                .max_height(155.0)
-                .show(ui, |ui| {
-                    ui.set_min_width(ui.available_width());
-                    if self.waves.is_empty() {
-                        ui.label("ここにエクスプローラーからWAVをドロップできます。");
-                    }
-                    for (index, path) in self.waves.iter().enumerate() {
-                        if ui
-                            .selectable_label(
-                                self.selected == Some(index),
-                                format!("{}. {}", index + 1, path.display()),
-                            )
-                            .clicked()
-                        {
-                            self.selected = Some(index);
-                        }
-                    }
-                });
-        });
+        if self.waves.len() > 1 {
+            ui.small("行をドラッグして並べ替え");
+        }
+        self.wave_list(ui);
         if self.mode.uses_image() {
             ui.horizontal_wrapped(|ui| {
                 ui.strong("静止画");
@@ -279,10 +278,12 @@ impl App {
                 }
                 if self.image.is_some() && ui.button("画像を外す").clicked() {
                     self.image = None;
+                    self.preview.set_path(None);
                 }
             });
             if let Some(image) = &self.image {
                 ui.label(image.display().to_string());
+                self.preview.show(ui);
             } else {
                 ui.label("PNG・JPEG画像を1枚選ぶか、ドロップしてください。");
             }
@@ -320,6 +321,85 @@ impl App {
                 ui.radio_value(&mut self.container, Container::Mov, "MOV");
                 ui.radio_value(&mut self.container, Container::Mkv, "MKV");
             });
+        }
+    }
+
+    fn wave_list(&mut self, ui: &mut Ui) {
+        let mut drop = None;
+        egui::Frame::group(ui.style()).show(ui, |ui| {
+            ScrollArea::vertical()
+                .id_salt("waves")
+                .max_height(155.0)
+                .show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    if self.waves.is_empty() {
+                        ui.label("ここにエクスプローラーからWAVをドロップできます。");
+                    }
+                    let pointer = ui.input(|input| input.pointer.interact_pos());
+                    for (index, path) in self.waves.iter().enumerate() {
+                        let row = ui
+                            .add(
+                                Button::new(format!("{}. {}", index + 1, path.display()))
+                                    .selected(self.selected == Some(index))
+                                    .sense(Sense::click_and_drag())
+                                    .truncate()
+                                    .frame(false)
+                                    .min_size(egui::vec2(ui.available_width(), 0.0)),
+                            )
+                            .on_hover_text(path.display().to_string());
+                        if row.clicked() {
+                            self.selected = Some(index);
+                        }
+                        if !ui.is_enabled() {
+                            continue;
+                        }
+                        if row.drag_started_by(egui::PointerButton::Primary) {
+                            egui::DragAndDrop::set_payload(ui.ctx(), WavDrag(index));
+                        }
+                        if let (Some(pointer), Some(_)) =
+                            (pointer, row.dnd_hover_payload::<WavDrag>())
+                        {
+                            let below = pointer.y > row.rect.center().y;
+                            let y = if below {
+                                row.rect.bottom()
+                            } else {
+                                row.rect.top()
+                            };
+                            ui.painter().hline(
+                                row.rect.x_range(),
+                                y,
+                                ui.visuals().selection.stroke,
+                            );
+                            if let Some(source) = row.dnd_release_payload::<WavDrag>() {
+                                drop = Some((source.0, index + usize::from(below)));
+                            }
+                        }
+                    }
+                    if ui.is_enabled()
+                        && egui::DragAndDrop::has_payload_of_type::<WavDrag>(ui.ctx())
+                    {
+                        let viewport = ui.clip_rect();
+                        if let Some(pointer) = pointer.filter(|pos| viewport.contains(*pos)) {
+                            let top = (viewport.top() + 18.0 - pointer.y).max(0.0);
+                            let bottom = (pointer.y - (viewport.bottom() - 18.0)).max(0.0);
+                            if top != bottom {
+                                ui.scroll_with_delta_animation(
+                                    egui::vec2(0.0, top - bottom),
+                                    egui::style::ScrollAnimation::none(),
+                                );
+                                ui.ctx().request_repaint();
+                            }
+                        }
+                    }
+                });
+        });
+        if let Some((source, insertion)) = drop {
+            if source < self.waves.len() {
+                let destination = insertion - usize::from(source < insertion);
+                let wave = self.waves.remove(source);
+                self.waves.insert(destination, wave);
+                self.selected = Some(destination);
+            }
         }
     }
 
@@ -390,6 +470,37 @@ impl App {
         if let Some((_, reply)) = self.pending.take() {
             let _ = reply.send(Decision::Stop);
         }
+    }
+
+    fn show_progress(&mut self, ctx: &Context) {
+        let Some(worker) = &self.worker else { return };
+        let cancelling = worker.cancel.load(Ordering::Relaxed);
+        egui::TopBottomPanel::bottom("conversion_progress").show(ctx, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                if ui.add_enabled(!cancelling, Button::new("中止")).clicked() {
+                    self.cancel();
+                }
+                if cancelling {
+                    ui.label("中止処理中…");
+                }
+                if let Some(progress) = &self.progress {
+                    ui.label(format!(
+                        "処理済み {}/{}件",
+                        progress.completed, progress.total
+                    ));
+                }
+            });
+            let fraction = self.progress.as_ref().map_or(0.0, Progress::fraction);
+            ui.add(
+                egui::ProgressBar::new(fraction)
+                    .text(format!("{}%", (fraction * 100.0).floor() as u32)),
+            );
+            if let Some(progress) = &self.progress {
+                ui.label(format!("処理中：{}", progress.current.display()));
+            } else {
+                ui.label("入力を確認しています…");
+            }
+        });
     }
 }
 
@@ -464,6 +575,7 @@ impl eframe::App for App {
             }
         }
 
+        self.show_progress(ctx);
         egui::CentralPanel::default().show(ctx, |ui| {
             ScrollArea::vertical().id_salt("main").show(ui, |ui| {
                 ui.heading("WavFrame");
@@ -472,24 +584,7 @@ impl eframe::App for App {
                 }
                 ui.add_enabled_ui(!busy, |ui| self.inputs(ui));
                 ui.separator();
-                if let Some(worker) = &self.worker {
-                    let cancelling = worker.cancel.load(Ordering::Relaxed);
-                    if ui.add_enabled(!cancelling, Button::new("中止")).clicked() {
-                        self.cancel();
-                    }
-                    if cancelling {
-                        ui.label("中止処理中…");
-                    }
-                    if let Some(progress) = &self.progress {
-                        ui.label(format!("処理中：{}", progress.current.display()));
-                        ui.label(format!(
-                            "処理済み {}/{}件",
-                            progress.completed, progress.total
-                        ));
-                    } else {
-                        ui.label("入力を確認しています…");
-                    }
-                } else if ui.button("変換開始").clicked() {
+                if !busy && ui.button("変換開始").clicked() {
                     self.start(ctx);
                 }
                 for notice in &self.notices {
@@ -505,5 +600,61 @@ impl eframe::App for App {
             });
         });
         self.confirmation(ctx);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dragging_wave_rows_inserts_them_in_display_order() {
+        let ctx = Context::default();
+        let mut app = App {
+            waves: ["first.wav", "second.wav", "third.wav"]
+                .map(PathBuf::from)
+                .to_vec(),
+            ..App::default()
+        };
+        let mut frame = |events| {
+            ctx.run(
+                egui::RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| app.wave_list(ui));
+                },
+            )
+        };
+        let layout = frame(Vec::new());
+        let row_label = |label| {
+            layout
+                .shapes
+                .iter()
+                .find_map(|shape| match &shape.shape {
+                    egui::Shape::Text(text) if text.galley.text() == label => {
+                        Some(text.visual_bounding_rect().center())
+                    }
+                    _ => None,
+                })
+                .expect("WAV row label")
+        };
+        let first = row_label("1. first.wav");
+        let last = row_label("3. third.wav") + egui::vec2(0.0, 4.0);
+        let button = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            pressed,
+            button: egui::PointerButton::Primary,
+            modifiers: egui::Modifiers::NONE,
+        };
+        frame(vec![egui::Event::PointerMoved(first), button(first, true)]);
+        frame(vec![egui::Event::PointerMoved(last)]);
+        frame(vec![button(last, false)]);
+        assert_eq!(
+            app.waves,
+            ["second.wav", "third.wav", "first.wav"].map(PathBuf::from)
+        );
+        assert_eq!(app.selected, Some(2));
     }
 }

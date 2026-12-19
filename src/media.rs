@@ -1,6 +1,6 @@
 use crate::job::Container;
 use crate::output::temporary;
-use crate::process::{args, check_cancel, find, run};
+use crate::process::{args, check_cancel, find, run, run_with_progress};
 use crate::wav::{self, Spec, Wave};
 use crate::{Error, Result};
 use serde::Deserialize;
@@ -158,6 +158,7 @@ impl Tools {
         target: Spec,
         raw: &Path,
         cancel: &AtomicBool,
+        mut progress: impl FnMut(u64),
     ) -> Result<u64> {
         let mut filters = Vec::new();
         if wave.spec.channels != target.channels {
@@ -176,7 +177,7 @@ impl Tools {
             filters.push(format!("atrim=end_sample={frames}"));
         }
         let mut command = ffmpeg_args();
-        command.extend(args(&["-f", "wav", "-i"]));
+        command.extend(args(&["-progress", "pipe:1", "-f", "wav", "-i"]));
         command.push(wave.path.as_os_str().to_owned());
         command.extend(args(&["-map", "0:a:0"]));
         if !filters.is_empty() {
@@ -185,11 +186,16 @@ impl Tools {
         }
         command.extend(args(&["-c:a", target.codec(), "-f", "data"]));
         command.push(raw.as_os_str().to_owned());
-        run(
+        run_with_progress(
             &self.ffmpeg,
             &command,
             &format!("PCMを変換できません：{}", wave.path.display()),
             cancel,
+            "out_time_us=",
+            |elapsed| {
+                let samples = u128::from(elapsed) * u128::from(target.rate) / 1_000_000;
+                progress((samples.min(frames) * u128::from(target.align())) as u64);
+            },
         )?;
         if raw
             .metadata()
@@ -209,6 +215,7 @@ impl Tools {
         container: Container,
         output: &Path,
         cancel: &AtomicBool,
+        mut progress: impl FnMut(f32),
     ) -> Result<()> {
         if wave.spec.bits != wave.spec.storage {
             return Err(Error::new("有効ビット深度と格納幅が異なるWAVを、ビット深度を維持したまま動画に格納できません。"));
@@ -235,6 +242,7 @@ impl Tools {
             "format=gbrap,premultiply=inplace=1,format=rgb24,scale=w='max(1,trunc(iw*min(1,min(1920/iw,1080/ih))))':h='max(1,trunc(ih*min(1,min(1920/iw,1080/ih))))',pad=1920:1080:(ow-iw)/2:(oh-ih)/2:black,setsar=1,format=yuv420p,loop=loop={repeats}:size=1:start=0,setpts=N"
         );
         let mut command = ffmpeg_args();
+        command.extend(args(&["-progress", "pipe:1"]));
         command.extend(args(&[
             "-f",
             "image2",
@@ -275,7 +283,17 @@ impl Tools {
         }
         command.extend(args(&["-f", container.muxer()]));
         command.push(output.as_os_str().to_owned());
-        run(&self.ffmpeg, &command, &context, cancel)?;
+        run_with_progress(
+            &self.ffmpeg,
+            &command,
+            &context,
+            cancel,
+            "frame=",
+            |encoded| {
+                progress(0.9 * (encoded as f32 / frames as f32).min(1.0));
+            },
+        )?;
+        progress(0.92);
 
         let result = self.probe(output, &[], &context, cancel)?;
         let verified_audio = audio(&result, wave.spec).is_some_and(|out| {
@@ -318,6 +336,7 @@ impl Tools {
                     .into(),
             });
         }
+        progress(0.99);
         Ok(())
     }
 }
@@ -411,33 +430,59 @@ pub(crate) fn merge(
     output: &mut File,
     folder: &Path,
     cancel: &AtomicBool,
-    mut progress: impl FnMut(&Path),
+    mut progress: impl FnMut(&Path, f32),
 ) -> Result<()> {
-    let bytes = waves
+    let (bytes, conversion_bytes) = waves
         .iter()
-        .try_fold(0u64, |total, wave| {
+        .try_fold((0u64, 0u64), |(total, converted), wave| {
             let frames = (u128::from(wave.frames()) * u128::from(target.rate))
                 .div_ceil(u128::from(wave.spec.rate));
             let bytes = u64::try_from(frames * u128::from(target.align())).ok()?;
-            total.checked_add(bytes)
+            let conversion = if wave.spec == target { 0 } else { bytes };
+            Some((
+                total.checked_add(bytes)?,
+                converted.checked_add(conversion)?,
+            ))
         })
         .ok_or_else(|| Error::new("連結結果が大きすぎます。"))?;
     let header = wav::header(target, bytes)?;
+    let total_work = bytes + conversion_bytes;
     let context = "連結したWAVを書き込めません。";
     output
         .write_all(&header)
         .map_err(|e| Error::io(context, e))?;
+    let mut finished = 0;
+    let mut last_percent = 0;
     for wave in waves {
         check_cancel(cancel)?;
-        progress(&wave.path);
+        progress(&wave.path, last_percent as f32 / 100.0);
+        let mut advanced = |count| {
+            finished += count;
+            let percent = finished * 99 / total_work;
+            if percent > last_percent {
+                progress(&wave.path, percent as f32 / 100.0);
+                last_percent = percent;
+            }
+        };
         if wave.spec == target {
-            wav::copy_exact(wave.samples()?, &mut *output, wave.bytes, cancel)?;
+            wav::copy_exact(
+                wave.samples()?,
+                &mut *output,
+                wave.bytes,
+                cancel,
+                &mut advanced,
+            )?;
         } else {
             let raw = temporary(folder)?.into_temp_path();
             let tools = tools.ok_or_else(|| Error::new("PCM変換に必要なFFmpegがありません。"))?;
-            let count = tools.convert_wave(wave, target, &raw, cancel)?;
+            let mut converted = 0;
+            let count = tools.convert_wave(wave, target, &raw, cancel, |position| {
+                advanced(position - converted);
+                converted = position;
+            })?;
+            advanced(count - converted);
             let source = File::open(&raw).map_err(|e| Error::io("変換したPCMを開けません。", e))?;
-            wav::copy_exact(source, &mut *output, count, cancel)?;
+            wav::copy_exact(source, &mut *output, count, cancel, &mut advanced)?;
         }
     }
     if bytes % 2 != 0 {
