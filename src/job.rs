@@ -1,4 +1,5 @@
-use crate::media::{self, Tools};
+pub use crate::encoder::{EncoderStatus, VideoEncoding};
+use crate::media::{self, Tools, VideoTarget};
 use crate::output;
 use crate::process::check_cancel;
 use crate::wav::{self, Wave};
@@ -8,6 +9,7 @@ use std::env;
 use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum Mode {
@@ -74,6 +76,7 @@ pub struct Request {
     pub image: Option<PathBuf>,
     pub folder: PathBuf,
     pub container: Container,
+    pub video_encoding: VideoEncoding,
 }
 
 pub enum Question {
@@ -96,6 +99,7 @@ pub struct Progress {
     pub completed: usize,
     pub total: usize,
     pub item_fraction: f32,
+    pub video_encoder: Option<Arc<EncoderStatus>>,
 }
 
 impl Progress {
@@ -120,6 +124,7 @@ pub struct Item {
 pub struct Report {
     pub items: Vec<Item>,
     pub stopped: bool,
+    pub video_encoder: Option<Arc<EncoderStatus>>,
 }
 
 pub fn is_wave(path: &Path) -> bool {
@@ -223,9 +228,19 @@ fn run_inner(
             completed: 0,
             total,
             item_fraction: 0.0,
+            video_encoder: None,
         });
         let tools = Tools::discover()?;
-        tools.video_capability(request.container, cancel)?;
+        let status =
+            Arc::new(tools.prepare_video(request.container, request.video_encoding, cancel)?);
+        report.video_encoder = Some(Arc::clone(&status));
+        progress(Progress {
+            current: image.clone(),
+            completed: 0,
+            total,
+            item_fraction: 0.0,
+            video_encoder: Some(Arc::clone(&status)),
+        });
         tools.check_image(image, cancel)?;
         for (index, path) in request.waves.iter().enumerate() {
             check_cancel(cancel)?;
@@ -239,6 +254,7 @@ fn run_inner(
                     completed: index,
                     total,
                     item_fraction,
+                    video_encoder: Some(Arc::clone(&status)),
                 })
             };
             item_progress(0.0);
@@ -253,8 +269,11 @@ fn run_inner(
                 tools.video(
                     &wave,
                     image,
-                    request.container,
-                    staged.path(),
+                    VideoTarget {
+                        output: staged.path(),
+                        container: request.container,
+                        encoder: status.actual,
+                    },
                     cancel,
                     item_progress,
                 )
@@ -272,6 +291,7 @@ fn run_inner(
             completed: 0,
             total,
             item_fraction: 0.0,
+            video_encoder: None,
         });
         waves.push(Wave::open(path, cancel)?);
     }
@@ -314,6 +334,7 @@ fn run_inner(
                     completed: 0,
                     total,
                     item_fraction,
+                    video_encoder: None,
                 });
             },
         )

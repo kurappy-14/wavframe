@@ -8,7 +8,8 @@ use std::sync::{mpsc, Arc};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 use wavframe::job::{
-    self, Container, Decision, Mode, Outcome, Progress, Question, Report, Request,
+    self, Container, Decision, EncoderStatus, Mode, Outcome, Progress, Question, Report, Request,
+    VideoEncoding,
 };
 use wavframe::Error;
 
@@ -108,6 +109,7 @@ impl Drop for Worker {
 pub struct App {
     mode: Mode,
     container: Container,
+    video_encoding: VideoEncoding,
     waves: Vec<PathBuf>,
     selected: Option<usize>,
     image: Option<PathBuf>,
@@ -161,6 +163,7 @@ impl App {
             image: self.image.clone(),
             folder: PathBuf::from(self.output_folder.trim()),
             container: self.container,
+            video_encoding: self.video_encoding,
         };
         self.notices.clear();
         self.error = None;
@@ -320,6 +323,24 @@ impl App {
                 ui.strong("動画形式");
                 ui.radio_value(&mut self.container, Container::Mov, "MOV");
                 ui.radio_value(&mut self.container, Container::Mkv, "MKV");
+            });
+            ui.horizontal_wrapped(|ui| {
+                ui.strong("映像エンコード");
+                egui::ComboBox::from_id_salt("video_encoding")
+                    .selected_text(self.video_encoding.label())
+                    .show_ui(ui, |ui| {
+                        for mode in [
+                            VideoEncoding::CpuStandard,
+                            VideoEncoding::CpuFast,
+                            VideoEncoding::GpuAuto,
+                            VideoEncoding::Nvidia,
+                            VideoEncoding::Amd,
+                            VideoEncoding::Intel,
+                            VideoEncoding::MediaFoundation,
+                        ] {
+                            ui.selectable_value(&mut self.video_encoding, mode, mode.label());
+                        }
+                    });
             });
         }
     }
@@ -496,6 +517,9 @@ impl App {
                     .text(format!("{}%", (fraction * 100.0).floor() as u32)),
             );
             if let Some(progress) = &self.progress {
+                if let Some(status) = progress.video_encoder.as_deref() {
+                    show_encoder(ui, status);
+                }
                 ui.label(format!("処理中：{}", progress.current.display()));
             } else {
                 ui.label("入力を確認しています…");
@@ -510,6 +534,13 @@ fn show_error(ui: &mut Ui, error: &Error) {
         ui.collapsing("診断メッセージ", |ui| {
             ui.label(RichText::new(&error.diagnostic).monospace());
         });
+    }
+}
+
+fn show_encoder(ui: &mut Ui, status: &EncoderStatus) {
+    ui.label(format!("使用エンコーダー：{}", status.actual.label()));
+    if let Some(fallback) = &status.fallback {
+        ui.label(&fallback.message);
     }
 }
 
@@ -531,6 +562,14 @@ fn show_report(ui: &mut Ui, report: &Report, total: usize) {
     ui.label(format!(
         "成功 {successful}件 / スキップ {skipped}件 / 失敗 {failed}件"
     ));
+    if let Some(status) = report.video_encoder.as_deref() {
+        show_encoder(ui, status);
+        if let Some(fallback) = &status.fallback {
+            ui.collapsing("GPUを使用できなかった理由", |ui| {
+                ui.label(RichText::new(&fallback.diagnostic).monospace());
+            });
+        }
+    }
     for (index, item) in report.items.iter().enumerate() {
         ui.push_id(index, |ui| {
             let status = match item.outcome {

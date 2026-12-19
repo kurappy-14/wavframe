@@ -1,6 +1,6 @@
 [package]
 name = "wavframe"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2021"
 license = "MIT"
 description = "WAVを連結し、静止画とWAVから非圧縮PCM音声の動画を作る、Rust製Windows GUI。"

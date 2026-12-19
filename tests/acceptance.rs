@@ -4,7 +4,9 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use tempfile::TempDir;
-use wavframe::job::{self, Container, Decision, Mode, Outcome, Question, Report, Request};
+use wavframe::job::{
+    self, Container, Decision, Mode, Outcome, Question, Report, Request, VideoEncoding,
+};
 
 fn fixture() -> TempDir {
     tempfile::Builder::new()
@@ -58,6 +60,7 @@ fn request(mode: Mode, waves: Vec<PathBuf>, folder: &Path) -> Request {
         folder: folder.into(),
         image: None,
         container: Container::Mov,
+        video_encoding: VideoEncoding::default(),
     }
 }
 
@@ -422,6 +425,63 @@ fn check_picture(path: &Path, small: bool) {
         colored(960, 1017);
         black(960, 1021);
     }
+}
+
+#[test]
+#[ignore = "FFmpeg and FFprobe with libx264 must be on PATH; available GPU backends are exercised"]
+fn alternative_video_encoders_keep_pcm_and_frame_count() {
+    let root = fixture();
+    let input = root.path().join("高速化 24.wav");
+    let picture = root.path().join("画像.png");
+    let pcm: Vec<_> = (0..6434i32)
+        .flat_map(|sample| {
+            let [a, b, c, _] = sample.wrapping_mul(811127).to_le_bytes();
+            [a, b, c]
+        })
+        .collect();
+    wave(&input, 48000, 24, 2, false, &pcm);
+    image(&picture, 95, 53);
+    for (container, extension) in [(Container::Mov, "mov"), (Container::Mkv, "mkv")] {
+        let output = input.with_extension(extension);
+        for encoding in [
+            VideoEncoding::CpuFast,
+            VideoEncoding::GpuAuto,
+            VideoEncoding::Nvidia,
+            VideoEncoding::Amd,
+            VideoEncoding::Intel,
+            VideoEncoding::MediaFoundation,
+        ] {
+            let mut req = request(Mode::Video, vec![input.clone()], root.path());
+            req.image = Some(picture.clone());
+            req.container = container;
+            req.video_encoding = encoding;
+            let report = run(req, no_question);
+            succeeded(&report, 1);
+            let status = report.video_encoder.as_ref().unwrap();
+            eprintln!(
+                "{} / {} → {}",
+                container.label(),
+                encoding.label(),
+                status.actual.label()
+            );
+            match &status.fallback {
+                Some(fallback) => {
+                    assert_ne!(encoding, VideoEncoding::CpuFast);
+                    assert_eq!(status.actual, VideoEncoding::CpuFast);
+                    assert!(!fallback.diagnostic.is_empty());
+                }
+                None if encoding == VideoEncoding::GpuAuto => assert!(!matches!(
+                    status.actual,
+                    VideoEncoding::GpuAuto | VideoEncoding::CpuFast | VideoEncoding::CpuStandard
+                )),
+                None => assert_eq!(status.actual, encoding),
+            }
+            assert_eq!(extract_pcm(&output, 24), pcm);
+            assert_eq!(video_frames(&output), 3);
+            fs::remove_file(&output).unwrap();
+        }
+    }
+    no_temps(root.path());
 }
 
 #[test]

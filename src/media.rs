@@ -1,3 +1,4 @@
+use crate::encoder::{self, EncoderStatus, VideoEncoding};
 use crate::job::Container;
 use crate::output::temporary;
 use crate::process::{args, check_cancel, find, run, run_with_progress};
@@ -14,6 +15,12 @@ use std::sync::atomic::AtomicBool;
 pub(crate) struct Tools {
     ffmpeg: PathBuf,
     ffprobe: PathBuf,
+}
+
+pub(crate) struct VideoTarget<'a> {
+    pub output: &'a Path,
+    pub container: Container,
+    pub encoder: VideoEncoding,
 }
 
 #[derive(Deserialize)]
@@ -54,19 +61,12 @@ impl Tools {
         })
     }
 
-    pub fn video_capability(&self, container: Container, cancel: &AtomicBool) -> Result<()> {
-        let encoders = run(
-            &self.ffmpeg,
-            &args(&["-hide_banner", "-encoders"]),
-            "FFmpegのエンコーダーを確認できません。",
-            cancel,
-        )?;
-        if !String::from_utf8_lossy(&encoders)
-            .lines()
-            .any(|line| line.split_whitespace().nth(1) == Some("libx264"))
-        {
-            return Err(Error::new("このFFmpegにはH.264エンコーダー libx264 がありません。libx264を有効にしたビルドを使用してください。"));
-        }
+    pub fn prepare_video(
+        &self,
+        container: Container,
+        requested: VideoEncoding,
+        cancel: &AtomicBool,
+    ) -> Result<EncoderStatus> {
         let muxers = run(
             &self.ffmpeg,
             &args(&["-hide_banner", "-muxers"]),
@@ -85,7 +85,33 @@ impl Tools {
                 )));
             }
         }
-        Ok(())
+        let encoders = run(
+            &self.ffmpeg,
+            &args(&["-hide_banner", "-encoders"]),
+            "FFmpegのエンコーダーを確認できません。",
+            cancel,
+        )?;
+        encoder::select(
+            requested,
+            &String::from_utf8_lossy(&encoders),
+            cancel,
+            |candidate| {
+                let input = format!(
+                    "color=c=black:s=1920x1080:r=30,format={}",
+                    candidate.pixel_format()
+                );
+                let mut command = ffmpeg_args();
+                command.extend(args(&["-f", "lavfi", "-i", &input, "-frames:v", "2"]));
+                add_video_encoder(&mut command, candidate);
+                command.extend(args(&["-abort_on", "empty_output", "-f", "null", "-"]));
+                let context = format!(
+                    "{}でH.264の試験エンコードに失敗しました。",
+                    candidate.label()
+                );
+                run(&self.ffmpeg, &command, &context, cancel)?;
+                Ok(())
+            },
+        )
     }
 
     fn probe(
@@ -212,11 +238,15 @@ impl Tools {
         &self,
         wave: &Wave,
         image: &Path,
-        container: Container,
-        output: &Path,
+        target: VideoTarget<'_>,
         cancel: &AtomicBool,
         mut progress: impl FnMut(f32),
     ) -> Result<()> {
+        let VideoTarget {
+            output,
+            container,
+            encoder,
+        } = target;
         if wave.spec.bits != wave.spec.storage {
             return Err(Error::new("有効ビット深度と格納幅が異なるWAVを、ビット深度を維持したまま動画に格納できません。"));
         }
@@ -238,8 +268,9 @@ impl Tools {
         let frames = (u128::from(wave.frames()) * 30).div_ceil(u128::from(wave.spec.rate));
         let repeats = i32::try_from(frames - 1)
             .map_err(|_| Error::new("音声が長すぎて静止画のフレーム数を指定できません。"))?;
+        let pixel_format = encoder.pixel_format();
         let filter = format!(
-            "format=gbrap,premultiply=inplace=1,format=rgb24,scale=w='max(1,trunc(iw*min(1,min(1920/iw,1080/ih))))':h='max(1,trunc(ih*min(1,min(1920/iw,1080/ih))))',pad=1920:1080:(ow-iw)/2:(oh-ih)/2:black,setsar=1,format=yuv420p,loop=loop={repeats}:size=1:start=0,setpts=N"
+            "format=gbrap,premultiply=inplace=1,format=rgb24,scale=w='max(1,trunc(iw*min(1,min(1920/iw,1080/ih))))':h='max(1,trunc(ih*min(1,min(1920/iw,1080/ih))))',pad=1920:1080:(ow-iw)/2:(oh-ih)/2:black,setsar=1,format={pixel_format},loop=loop={repeats}:size=1:start=0,setpts=N"
         );
         let mut command = ffmpeg_args();
         command.extend(args(&["-progress", "pipe:1"]));
@@ -265,9 +296,8 @@ impl Tools {
             "-vf",
         ]));
         command.push(filter.into());
-        command.extend(args(&[
-            "-c:v", "libx264", "-preset", "medium", "-bf", "0", "-c:a", "copy",
-        ]));
+        add_video_encoder(&mut command, encoder);
+        command.extend(args(&["-c:a", "copy"]));
         if container == Container::Mov {
             // The movie header must represent audio sample boundaries exactly.
             let timescale = u64::from(wave.spec.rate) * 30 / gcd(wave.spec.rate, 30);
@@ -339,6 +369,11 @@ impl Tools {
         progress(0.99);
         Ok(())
     }
+}
+
+fn add_video_encoder(command: &mut Vec<OsString>, encoder: VideoEncoding) {
+    command.extend(args(&["-c:v", encoder.codec(), "-bf", "0"]));
+    command.extend(args(encoder.options()));
 }
 
 fn ffmpeg_args() -> Vec<OsString> {

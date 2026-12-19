@@ -1,3 +1,4 @@
+mod encoder;
 pub mod job;
 mod media;
 mod output;
