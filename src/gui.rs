@@ -1,0 +1,509 @@
+use eframe::egui::{self, Button, Context, Id, Modal, RichText, ScrollArea, Ui, ViewportCommand};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc};
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
+use wavframe::job::{
+    self, Container, Decision, Mode, Outcome, Progress, Question, Report, Request,
+};
+use wavframe::Error;
+
+pub fn install_fonts(ctx: &Context) {
+    let mut candidates = Vec::new();
+    if let Some(root) = std::env::var_os("WINDIR") {
+        let fonts = PathBuf::from(root).join("Fonts");
+        candidates
+            .extend(["meiryo.ttc", "YuGothM.ttc", "msgothic.ttc"].map(|name| fonts.join(name)));
+    }
+    if let Some(data) = candidates
+        .into_iter()
+        .find_map(|path| std::fs::read(path).ok())
+    {
+        let mut fonts = egui::FontDefinitions::default();
+        let name = "windows-japanese".to_owned();
+        fonts
+            .font_data
+            .insert(name.clone(), Arc::new(egui::FontData::from_owned(data)));
+        for family in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
+            fonts.families.entry(family).or_default().push(name.clone());
+        }
+        ctx.set_fonts(fonts);
+    }
+}
+
+enum Message {
+    Progress(Progress),
+    Ask(Question, mpsc::Sender<Decision>),
+    Finished(Result<Report, Error>),
+}
+
+struct Worker {
+    messages: mpsc::Receiver<Message>,
+    cancel: Arc<AtomicBool>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl Worker {
+    fn start(request: Request, ctx: Context) -> std::io::Result<Self> {
+        let (send, messages) = mpsc::channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let token = Arc::clone(&cancel);
+        let thread = thread::Builder::new()
+            .name("wavframe-job".into())
+            .spawn(move || {
+                let result = job::run(
+                    request,
+                    &token,
+                    |progress| {
+                        let _ = send.send(Message::Progress(progress));
+                        ctx.request_repaint();
+                    },
+                    |question| {
+                        let (reply, receive) = mpsc::channel();
+                        if send.send(Message::Ask(question, reply)).is_err() {
+                            return Decision::Stop;
+                        }
+                        ctx.request_repaint();
+                        while !token.load(Ordering::Relaxed) {
+                            match receive.recv_timeout(Duration::from_millis(50)) {
+                                Ok(answer) => return answer,
+                                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                            }
+                        }
+                        Decision::Stop
+                    },
+                );
+                let _ = send.send(Message::Finished(result));
+                ctx.request_repaint();
+            })?;
+        Ok(Self {
+            messages,
+            cancel,
+            thread: Some(thread),
+        })
+    }
+
+    fn cancel(&self) {
+        self.cancel.store(true, Ordering::Relaxed);
+    }
+}
+
+impl Drop for Worker {
+    fn drop(&mut self) {
+        self.cancel();
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+#[derive(Default)]
+pub struct App {
+    mode: Mode,
+    container: Container,
+    waves: Vec<PathBuf>,
+    selected: Option<usize>,
+    image: Option<PathBuf>,
+    output_folder: String,
+    folder_initialized: bool,
+    notices: Vec<String>,
+    worker: Option<Worker>,
+    pending: Option<(Question, mpsc::Sender<Decision>)>,
+    progress: Option<Progress>,
+    report: Option<Report>,
+    error: Option<Error>,
+    close_after_work: bool,
+}
+
+impl App {
+    fn add(&mut self, paths: Vec<PathBuf>) {
+        self.notices.clear();
+        let mut images = Vec::new();
+        for path in paths {
+            if job::is_wave(&path) {
+                if !self.folder_initialized {
+                    self.output_folder =
+                        path.parent().unwrap_or(Path::new("")).display().to_string();
+                    self.folder_initialized = true;
+                }
+                self.waves.push(path);
+            } else if job::is_image(&path) {
+                images.push(path);
+            } else {
+                self.notices
+                    .push(format!("非対応の入力形式です：{}", path.display()));
+            }
+        }
+        match images.len() {
+            1 => self.image = images.pop(),
+            n if n > 1 => self
+                .notices
+                .push("画像は1枚ずつ追加してください。現在の画像はそのままです。".into()),
+            _ => {}
+        }
+    }
+
+    fn start(&mut self, ctx: &Context) {
+        let request = Request {
+            mode: self.mode,
+            waves: self.waves.clone(),
+            image: self.image.clone(),
+            folder: PathBuf::from(self.output_folder.trim()),
+            container: self.container,
+        };
+        self.notices.clear();
+        self.error = None;
+        self.report = None;
+        self.progress = None;
+        if let Err(error) = request.validate() {
+            self.error = Some(error);
+            return;
+        }
+        match Worker::start(request, ctx.clone()) {
+            Ok(worker) => self.worker = Some(worker),
+            Err(error) => {
+                self.error = Some(Error {
+                    message: "バックグラウンド処理を開始できません。".into(),
+                    diagnostic: error.to_string(),
+                })
+            }
+        }
+    }
+
+    fn receive(&mut self, ctx: &Context) {
+        let Some(worker) = &self.worker else { return };
+        ctx.request_repaint_after(Duration::from_millis(150));
+        loop {
+            match worker.messages.try_recv() {
+                Ok(Message::Progress(progress)) => self.progress = Some(progress),
+                Ok(Message::Ask(question, reply)) => {
+                    if worker.cancel.load(Ordering::Relaxed) {
+                        let _ = reply.send(Decision::Stop);
+                    } else {
+                        self.pending = Some((question, reply));
+                    }
+                }
+                Ok(Message::Finished(result)) => {
+                    match result {
+                        Ok(report) => self.report = Some(report),
+                        Err(error) => self.error = Some(error),
+                    }
+                    self.worker = None;
+                    self.pending = None;
+                    break;
+                }
+                Err(mpsc::TryRecvError::Empty) => break,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.error = Some(Error {
+                        message: "バックグラウンド処理が予期せず終了しました。".into(),
+                        diagnostic: String::new(),
+                    });
+                    self.worker = None;
+                    self.pending = None;
+                    break;
+                }
+            }
+        }
+    }
+
+    fn inputs(&mut self, ui: &mut Ui) {
+        ui.horizontal_wrapped(|ui| {
+            for mode in [Mode::Merge, Mode::Video, Mode::Batch] {
+                ui.radio_value(&mut self.mode, mode, mode.label());
+            }
+        });
+        ui.separator();
+        ui.horizontal_wrapped(|ui| {
+            ui.strong(format!("WAV一覧（{}本）", self.waves.len()));
+            if ui.button("WAVを追加…").clicked() {
+                if let Some(paths) = rfd::FileDialog::new()
+                    .add_filter("WAV", &["wav"])
+                    .pick_files()
+                {
+                    self.add(paths);
+                }
+            }
+            if let Some(index) = self.selected {
+                if ui.add_enabled(index > 0, Button::new("上へ")).clicked() {
+                    self.waves.swap(index, index - 1);
+                    self.selected = Some(index - 1);
+                }
+                if ui
+                    .add_enabled(index + 1 < self.waves.len(), Button::new("下へ"))
+                    .clicked()
+                {
+                    self.waves.swap(index, index + 1);
+                    self.selected = Some(index + 1);
+                }
+                if ui.button("一覧から削除").clicked() {
+                    let index = self.selected.expect("selected WAV");
+                    self.waves.remove(index);
+                    self.selected = None;
+                }
+            }
+        });
+        egui::Frame::group(ui.style()).show(ui, |ui| {
+            ScrollArea::vertical()
+                .id_salt("waves")
+                .max_height(155.0)
+                .show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    if self.waves.is_empty() {
+                        ui.label("ここにエクスプローラーからWAVをドロップできます。");
+                    }
+                    for (index, path) in self.waves.iter().enumerate() {
+                        if ui
+                            .selectable_label(
+                                self.selected == Some(index),
+                                format!("{}. {}", index + 1, path.display()),
+                            )
+                            .clicked()
+                        {
+                            self.selected = Some(index);
+                        }
+                    }
+                });
+        });
+        if self.mode.uses_image() {
+            ui.horizontal_wrapped(|ui| {
+                ui.strong("静止画");
+                if ui.button("画像を選択・差し替え…").clicked() {
+                    if let Some(path) = rfd::FileDialog::new()
+                        .add_filter("PNG / JPEG", &["png", "jpg", "jpeg"])
+                        .pick_file()
+                    {
+                        self.add(vec![path]);
+                    }
+                }
+                if self.image.is_some() && ui.button("画像を外す").clicked() {
+                    self.image = None;
+                }
+            });
+            if let Some(image) = &self.image {
+                ui.label(image.display().to_string());
+            } else {
+                ui.label("PNG・JPEG画像を1枚選ぶか、ドロップしてください。");
+            }
+        } else if let Some(image) = &self.image {
+            ui.label(format!(
+                "設定済みの静止画（動画モードで使用）：{}",
+                image.display()
+            ));
+        }
+        ui.horizontal(|ui| {
+            ui.strong("出力フォルダ");
+            let width = (ui.available_width() - 75.0).max(120.0);
+            if ui
+                .add(egui::TextEdit::singleline(&mut self.output_folder).desired_width(width))
+                .changed()
+            {
+                self.folder_initialized = true;
+            }
+            if ui.button("参照…").clicked() {
+                let dialog = rfd::FileDialog::new();
+                let dialog = if Path::new(&self.output_folder).is_dir() {
+                    dialog.set_directory(&self.output_folder)
+                } else {
+                    dialog
+                };
+                if let Some(path) = dialog.pick_folder() {
+                    self.output_folder = path.display().to_string();
+                    self.folder_initialized = true;
+                }
+            }
+        });
+        if self.mode.uses_image() {
+            ui.horizontal(|ui| {
+                ui.strong("動画形式");
+                ui.radio_value(&mut self.container, Container::Mov, "MOV");
+                ui.radio_value(&mut self.container, Container::Mkv, "MKV");
+            });
+        }
+    }
+
+    fn confirmation(&mut self, ctx: &Context) {
+        let Some((question, _)) = &self.pending else {
+            return;
+        };
+        let dialog = Modal::new(Id::new("confirmation")).show(ctx, |ui| {
+            ui.set_max_width(620.0);
+            match question {
+                Question::Convert { inputs, output } => {
+                    ui.heading("PCM仕様の変換を確認");
+                    ui.label(
+                        "入力の仕様が異なります。変換によりサンプル値が変わる可能性があります。",
+                    );
+                    ui.strong(format!("出力：{output}"));
+                    ScrollArea::vertical().max_height(230.0).show(ui, |ui| {
+                        for (path, spec) in inputs {
+                            ui.label(path.display().to_string());
+                            ui.label(spec);
+                            ui.separator();
+                        }
+                    });
+                    ui.horizontal_wrapped(|ui| {
+                        if ui.button("承認して変換・連結").clicked() {
+                            return Some(Decision::Approve);
+                        }
+                        if ui.button("拒否して中止").clicked() {
+                            return Some(Decision::Stop);
+                        }
+                        None
+                    })
+                    .inner
+                }
+                Question::Overwrite(path) => {
+                    ui.heading("同名ファイルがあります");
+                    ui.label(path.display().to_string());
+                    ui.horizontal_wrapped(|ui| {
+                        if ui.button("上書き").clicked() {
+                            return Some(Decision::Approve);
+                        }
+                        if ui.button("このファイルをスキップ").clicked() {
+                            return Some(Decision::Skip);
+                        }
+                        if ui.button("残りの処理を中止").clicked() {
+                            return Some(Decision::Stop);
+                        }
+                        None
+                    })
+                    .inner
+                }
+            }
+        });
+        if let Some(decision) = dialog
+            .inner
+            .or_else(|| dialog.should_close().then_some(Decision::Stop))
+        {
+            if let Some((_, reply)) = self.pending.take() {
+                let _ = reply.send(decision);
+            }
+        }
+    }
+
+    fn cancel(&mut self) {
+        if let Some(worker) = &self.worker {
+            worker.cancel();
+        }
+        if let Some((_, reply)) = self.pending.take() {
+            let _ = reply.send(Decision::Stop);
+        }
+    }
+}
+
+fn show_error(ui: &mut Ui, error: &Error) {
+    ui.label(RichText::new(&error.message).color(ui.visuals().error_fg_color));
+    if !error.diagnostic.is_empty() {
+        ui.collapsing("診断メッセージ", |ui| {
+            ui.label(RichText::new(&error.diagnostic).monospace());
+        });
+    }
+}
+
+fn show_report(ui: &mut Ui, report: &Report, total: usize) {
+    let (mut successful, mut skipped, mut failed) = (0, 0, 0);
+    for item in &report.items {
+        match item.outcome {
+            Outcome::Success => successful += 1,
+            Outcome::Skipped => skipped += 1,
+            Outcome::Failed(_) => failed += 1,
+        }
+    }
+    let status = if report.stopped { "中止" } else { "完了" };
+    ui.heading(format!(
+        "{status}：処理済み {}/{}件",
+        report.items.len(),
+        total
+    ));
+    ui.label(format!(
+        "成功 {successful}件 / スキップ {skipped}件 / 失敗 {failed}件"
+    ));
+    for (index, item) in report.items.iter().enumerate() {
+        ui.push_id(index, |ui| {
+            let status = match item.outcome {
+                Outcome::Success => "成功",
+                Outcome::Skipped => "スキップ",
+                Outcome::Failed(_) => "失敗",
+            };
+            ui.label(format!("{status}：{}", item.output.display()));
+            if let Some(input) = &item.input {
+                ui.label(format!("入力：{}", input.display()));
+            }
+            if let Outcome::Failed(error) = &item.outcome {
+                show_error(ui, error);
+            }
+        });
+    }
+}
+
+impl eframe::App for App {
+    fn update(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
+        self.receive(ctx);
+        let busy = self.worker.is_some();
+        if busy && ctx.input(|input| input.viewport().close_requested()) {
+            ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+            self.close_after_work = true;
+            self.cancel();
+        } else if !busy && self.close_after_work {
+            ctx.send_viewport_cmd(ViewportCommand::Close);
+        }
+
+        if !busy {
+            let dropped = ctx.input(|input| {
+                input
+                    .raw
+                    .dropped_files
+                    .iter()
+                    .filter_map(|file| file.path.clone())
+                    .collect::<Vec<_>>()
+            });
+            if !dropped.is_empty() {
+                self.add(dropped);
+            }
+        }
+
+        egui::CentralPanel::default().show(ctx, |ui| {
+            ScrollArea::vertical().id_salt("main").show(ui, |ui| {
+                ui.heading("WavFrame");
+                if !busy && ctx.input(|input| !input.raw.hovered_files.is_empty()) {
+                    ui.strong("ファイルをドロップして追加");
+                }
+                ui.add_enabled_ui(!busy, |ui| self.inputs(ui));
+                ui.separator();
+                if let Some(worker) = &self.worker {
+                    let cancelling = worker.cancel.load(Ordering::Relaxed);
+                    if ui.add_enabled(!cancelling, Button::new("中止")).clicked() {
+                        self.cancel();
+                    }
+                    if cancelling {
+                        ui.label("中止処理中…");
+                    }
+                    if let Some(progress) = &self.progress {
+                        ui.label(format!("処理中：{}", progress.current.display()));
+                        ui.label(format!(
+                            "処理済み {}/{}件",
+                            progress.completed, progress.total
+                        ));
+                    } else {
+                        ui.label("入力を確認しています…");
+                    }
+                } else if ui.button("変換開始").clicked() {
+                    self.start(ctx);
+                }
+                for notice in &self.notices {
+                    ui.label(RichText::new(notice).color(ui.visuals().error_fg_color));
+                }
+                if let Some(error) = &self.error {
+                    show_error(ui, error);
+                }
+                if let Some(report) = &self.report {
+                    let total = self.progress.as_ref().map_or(0, |progress| progress.total);
+                    show_report(ui, report, total);
+                }
+            });
+        });
+        self.confirmation(ctx);
+    }
+}

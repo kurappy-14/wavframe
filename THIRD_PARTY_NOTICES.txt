@@ -1,0 +1,27 @@
+WavFrame — Third-party notices
+
+WavFrame's own code is licensed under MIT (LICENSE).
+
+See RUST_DEPENDENCY_LICENSES.txt in the distribution for the dependency
+licenses of the Windows build. See FONT_LICENSES for the notices shipped
+with the fonts embedded by egui (epaint_default_fonts):
+
+  Hack: Bitstream Vera and additional Hack terms (Hack-Regular.txt).
+  Noto Emoji: SIL Open Font License 1.1 (OFL.txt).
+  Ubuntu Light: Ubuntu Font Licence 1.0 (UFL.txt).
+  emoji-icon-font: MIT (emoji-icon-font-mit-license.txt).
+
+The Windows GUI may use Japanese fonts already installed with Windows.
+Those fonts are not redistributed with WavFrame.
+
+Some OpenGL, WGL and EGL bindings are generated from Khronos registry data
+(see KHRONOS_REGISTRY_NOTICES.txt in the distribution). Parts of the Rust
+standard library are included in the executable; see RUST_TOOLCHAIN_LICENSES
+for the license and copyright notices from the toolchain used to build it.
+
+FFmpeg and FFprobe are external programs. The separate-install distribution
+does not include either executable. An FFmpeg-bundled distribution must
+replace this paragraph with the exact build/version, configuration, source
+and license details, and supply the applicable licenses and any required
+corresponding source for that build. WavFrame's MIT license does not cover
+those executables.
