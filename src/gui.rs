@@ -115,7 +115,7 @@ pub struct App {
     image: Option<PathBuf>,
     preview: Preview,
     output_folder: String,
-    folder_initialized: bool,
+    manual_folder: bool,
     notices: Vec<String>,
     worker: Option<Worker>,
     pending: Option<(Question, mpsc::Sender<Decision>)>,
@@ -126,16 +126,47 @@ pub struct App {
 }
 
 impl App {
+    fn reset_result(&mut self) {
+        self.error = None;
+        self.report = None;
+        self.progress = None;
+    }
+
+    fn use_wave_folder(&mut self) {
+        self.manual_folder = false;
+        self.output_folder = self
+            .waves
+            .first()
+            .and_then(|path| path.parent())
+            .map(|folder| folder.display().to_string())
+            .unwrap_or_default();
+        self.reset_result();
+    }
+
+    fn remove_waves(&mut self, range: std::ops::Range<usize>) {
+        self.waves.drain(range);
+        self.selected = None;
+        self.notices.clear();
+        // Reordering alone must not redirect output. Keep the automatic folder
+        // until its last input is removed.
+        if !self.manual_folder
+            && !self
+                .waves
+                .iter()
+                .any(|wave| wave.parent() == Some(Path::new(&self.output_folder)))
+        {
+            self.use_wave_folder();
+        } else {
+            self.reset_result();
+        }
+    }
+
     fn add(&mut self, paths: Vec<PathBuf>) {
         self.notices.clear();
         let mut images = Vec::new();
+        let previous_count = self.waves.len();
         for path in paths {
             if job::is_wave(&path) {
-                if !self.folder_initialized {
-                    self.output_folder =
-                        path.parent().unwrap_or(Path::new("")).display().to_string();
-                    self.folder_initialized = true;
-                }
                 self.waves.push(path);
             } else if job::is_image(&path) {
                 images.push(path);
@@ -143,6 +174,12 @@ impl App {
                 self.notices
                     .push(format!("非対応の入力形式です：{}", path.display()));
             }
+        }
+        let added_waves = self.waves.len() != previous_count;
+        if added_waves && !self.manual_folder && self.output_folder.trim().is_empty() {
+            self.use_wave_folder();
+        } else if added_waves || images.len() == 1 {
+            self.reset_result();
         }
         match images.len() {
             1 => {
@@ -166,9 +203,7 @@ impl App {
             video_encoding: self.video_encoding,
         };
         self.notices.clear();
-        self.error = None;
-        self.report = None;
-        self.progress = None;
+        self.reset_result();
         if let Err(error) = request.validate() {
             self.error = Some(error);
             return;
@@ -223,7 +258,9 @@ impl App {
     fn inputs(&mut self, ui: &mut Ui) {
         ui.horizontal_wrapped(|ui| {
             for mode in [Mode::Merge, Mode::Video, Mode::Batch] {
-                ui.radio_value(&mut self.mode, mode, mode.label());
+                if ui.radio_value(&mut self.mode, mode, mode.label()).changed() {
+                    self.reset_result();
+                }
             }
         });
         ui.separator();
@@ -241,6 +278,7 @@ impl App {
                 if ui.add_enabled(index > 0, Button::new("上へ")).clicked() {
                     self.waves.swap(index, index - 1);
                     self.selected = Some(index - 1);
+                    self.reset_result();
                 }
                 if ui
                     .add_enabled(index + 1 < self.waves.len(), Button::new("下へ"))
@@ -248,11 +286,11 @@ impl App {
                 {
                     self.waves.swap(index, index + 1);
                     self.selected = Some(index + 1);
+                    self.reset_result();
                 }
                 if ui.button("一覧から削除").clicked() {
                     let index = self.selected.expect("selected WAV");
-                    self.waves.remove(index);
-                    self.selected = None;
+                    self.remove_waves(index..index + 1);
                 }
             }
             if ui
@@ -260,8 +298,7 @@ impl App {
                 .on_hover_text("一覧から取り除きます。元のWAVファイルは削除しません。")
                 .clicked()
             {
-                self.waves.clear();
-                self.selected = None;
+                self.remove_waves(0..self.waves.len());
             }
         });
         if self.waves.len() > 1 {
@@ -282,6 +319,7 @@ impl App {
                 if self.image.is_some() && ui.button("画像を外す").clicked() {
                     self.image = None;
                     self.preview.set_path(None);
+                    self.reset_result();
                 }
             });
             if let Some(image) = &self.image {
@@ -298,12 +336,13 @@ impl App {
         }
         ui.horizontal(|ui| {
             ui.strong("出力フォルダ");
-            let width = (ui.available_width() - 75.0).max(120.0);
+            let width = (ui.available_width() - 135.0).max(120.0);
             if ui
                 .add(egui::TextEdit::singleline(&mut self.output_folder).desired_width(width))
                 .changed()
             {
-                self.folder_initialized = true;
+                self.manual_folder = !self.output_folder.trim().is_empty();
+                self.reset_result();
             }
             if ui.button("参照…").clicked() {
                 let dialog = rfd::FileDialog::new();
@@ -314,11 +353,20 @@ impl App {
                 };
                 if let Some(path) = dialog.pick_folder() {
                     self.output_folder = path.display().to_string();
-                    self.folder_initialized = true;
+                    self.manual_folder = true;
+                    self.reset_result();
                 }
+            }
+            if ui
+                .button("自動")
+                .on_hover_text("一覧の先頭のWAVと同じフォルダに戻す")
+                .clicked()
+            {
+                self.use_wave_folder();
             }
         });
         if self.mode.uses_image() {
+            let previous = (self.container, self.video_encoding);
             ui.horizontal(|ui| {
                 ui.strong("動画形式");
                 ui.radio_value(&mut self.container, Container::Mov, "MOV");
@@ -342,6 +390,9 @@ impl App {
                         }
                     });
             });
+            if previous != (self.container, self.video_encoding) {
+                self.reset_result();
+            }
         }
     }
 
@@ -420,6 +471,9 @@ impl App {
                 let wave = self.waves.remove(source);
                 self.waves.insert(destination, wave);
                 self.selected = Some(destination);
+                if source != destination {
+                    self.reset_result();
+                }
             }
         }
     }
@@ -645,6 +699,44 @@ impl eframe::App for App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn automatic_folder_tracks_replacement_and_removal() {
+        let mut app = App::default();
+        app.add(vec!["A/one.wav".into(), "B/two.WAV".into()]);
+        assert_eq!(app.output_folder, "A");
+        app.waves.swap(0, 1);
+        app.add(vec!["C/three.wav".into()]);
+        assert_eq!(app.output_folder, "A");
+        app.report = Some(Report::default());
+        app.remove_waves(1..2);
+        assert_eq!(app.output_folder, "B");
+        assert!(app.report.is_none());
+        app.remove_waves(0..2);
+        assert!(app.output_folder.is_empty());
+        app.add(vec!["D/new.wav".into()]);
+        assert_eq!(app.output_folder, "D");
+        app.remove_waves(0..1);
+        app.add(vec!["E/last.wav".into()]);
+        assert_eq!(app.output_folder, "E");
+    }
+
+    #[test]
+    fn manual_folder_survives_replacement_until_auto_is_selected() {
+        let mut app = App {
+            manual_folder: true,
+            output_folder: "出力先".into(),
+            ..App::default()
+        };
+        app.add(vec!["A/one.wav".into()]);
+        app.remove_waves(0..1);
+        app.add(vec!["B/two.wav".into(), "C/three.wav".into()]);
+        assert_eq!(app.output_folder, "出力先");
+        app.use_wave_folder();
+        assert_eq!(app.output_folder, "B");
+        app.remove_waves(0..1);
+        assert_eq!(app.output_folder, "C");
+    }
 
     #[test]
     fn dragging_wave_rows_inserts_them_in_display_order() {
