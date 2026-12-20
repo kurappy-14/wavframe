@@ -9,7 +9,7 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 use wavframe::job::{
     self, Container, Decision, EncoderStatus, Mode, Outcome, Progress, Question, Report, Request,
-    VideoEncoding,
+    VideoEncoding, AUDIO_EXTENSIONS, IMAGE_EXTENSIONS,
 };
 use wavframe::Error;
 
@@ -166,7 +166,7 @@ impl App {
         let mut images = Vec::new();
         let previous_count = self.waves.len();
         for path in paths {
-            if job::is_wave(&path) {
+            if job::is_audio(&path) {
                 self.waves.push(path);
             } else if job::is_image(&path) {
                 images.push(path);
@@ -265,10 +265,10 @@ impl App {
         });
         ui.separator();
         ui.horizontal_wrapped(|ui| {
-            ui.strong(format!("WAV一覧（{}本）", self.waves.len()));
-            if ui.button("WAVを追加…").clicked() {
+            ui.strong(format!("音声一覧（{}本）", self.waves.len()));
+            if ui.button("音声を追加…").clicked() {
                 if let Some(paths) = rfd::FileDialog::new()
-                    .add_filter("WAV", &["wav"])
+                    .add_filter("WAV / MP3", AUDIO_EXTENSIONS)
                     .pick_files()
                 {
                     self.add(paths);
@@ -289,13 +289,13 @@ impl App {
                     self.reset_result();
                 }
                 if ui.button("一覧から削除").clicked() {
-                    let index = self.selected.expect("selected WAV");
+                    let index = self.selected.expect("selected audio");
                     self.remove_waves(index..index + 1);
                 }
             }
             if ui
-                .add_enabled(!self.waves.is_empty(), Button::new("WAV一覧をすべて削除"))
-                .on_hover_text("一覧から取り除きます。元のWAVファイルは削除しません。")
+                .add_enabled(!self.waves.is_empty(), Button::new("音声一覧をすべて削除"))
+                .on_hover_text("一覧から取り除きます。元のファイルは削除しません。")
                 .clicked()
             {
                 self.remove_waves(0..self.waves.len());
@@ -310,7 +310,7 @@ impl App {
                 ui.strong("静止画");
                 if ui.button("画像を選択・差し替え…").clicked() {
                     if let Some(path) = rfd::FileDialog::new()
-                        .add_filter("PNG / JPEG", &["png", "jpg", "jpeg"])
+                        .add_filter("PNG / JPEG / WebP", IMAGE_EXTENSIONS)
                         .pick_file()
                     {
                         self.add(vec![path]);
@@ -326,7 +326,7 @@ impl App {
                 ui.label(image.display().to_string());
                 self.preview.show(ui);
             } else {
-                ui.label("PNG・JPEG画像を1枚選ぶか、ドロップしてください。");
+                ui.label("PNG・JPEG・WebP画像を1枚選ぶか、ドロップしてください。");
             }
         } else if let Some(image) = &self.image {
             ui.label(format!(
@@ -359,7 +359,7 @@ impl App {
             }
             if ui
                 .button("自動")
-                .on_hover_text("一覧の先頭のWAVと同じフォルダに戻す")
+                .on_hover_text("一覧の先頭の音声と同じフォルダに戻す")
                 .clicked()
             {
                 self.use_wave_folder();
@@ -405,7 +405,7 @@ impl App {
                 .show(ui, |ui| {
                     ui.set_min_width(ui.available_width());
                     if self.waves.is_empty() {
-                        ui.label("ここにエクスプローラーからWAVをドロップできます。");
+                        ui.label("ここにエクスプローラーからWAV・MP3をドロップできます。");
                     }
                     let pointer = ui.input(|input| input.pointer.interact_pos());
                     for (index, path) in self.waves.iter().enumerate() {
@@ -703,7 +703,7 @@ mod tests {
     #[test]
     fn automatic_folder_tracks_replacement_and_removal() {
         let mut app = App::default();
-        app.add(vec!["A/one.wav".into(), "B/two.WAV".into()]);
+        app.add(vec!["A/one.wav".into(), "B/two.MP3".into()]);
         assert_eq!(app.output_folder, "A");
         app.waves.swap(0, 1);
         app.add(vec!["C/three.wav".into()]);

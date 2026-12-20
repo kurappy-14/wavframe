@@ -140,18 +140,20 @@ impl Tools {
     }
 
     pub fn check_image(&self, path: &Path, cancel: &AtomicBool) -> Result<()> {
-        let context = format!("PNGまたはJPEG画像を読み取れません：{}", path.display());
+        let context = format!("PNG・JPEG・WebP画像を読み取れません：{}", path.display());
         if !path.is_file() {
             return Err(Error::new(context));
         }
-        let mut magic = [0; 8];
+        let mut magic = [0; 12];
         File::open(path)
             .and_then(|mut file| file.read_exact(&mut magic))
             .map_err(|e| Error::io(&context, e))?;
-        let codec = if magic == *b"\x89PNG\r\n\x1a\n" {
+        let codec = if magic.starts_with(b"\x89PNG\r\n\x1a\n") {
             "png"
         } else if magic.starts_with(&[0xff, 0xd8, 0xff]) {
             "mjpeg"
+        } else if magic.starts_with(b"RIFF") && &magic[8..] == b"WEBP" {
+            "webp"
         } else {
             return Err(Error::new(context));
         };
@@ -176,6 +178,43 @@ impl Tools {
         ]));
         run(&self.ffmpeg, &command, &context, cancel)?;
         Ok(())
+    }
+
+    pub fn decode_mp3(&self, path: &Path, folder: &Path, cancel: &AtomicBool) -> Result<Wave> {
+        let context = format!("MP3を読み取れません：{}", path.display());
+        if !path.is_file() {
+            return Err(Error::new(context));
+        }
+        let probe = self.probe(path, &["-f", "mp3"], &context, cancel)?;
+        let audio = probe
+            .streams
+            .iter()
+            .find(|stream| stream.codec_type == "audio");
+        if audio.and_then(|stream| stream.codec_name.as_deref()) != Some("mp3") {
+            return Err(Error::new(context));
+        }
+
+        let decoded = temporary(folder)?.into_temp_path();
+        let mut command = ffmpeg_args();
+        command.extend(args(&["-protocol_whitelist", "file", "-f", "mp3", "-i"]));
+        command.push(path.as_os_str().to_owned());
+        command.extend(args(&[
+            "-map",
+            "0:a:0",
+            "-map_metadata",
+            "-1",
+            "-c:a",
+            "pcm_s24le",
+            "-rf64",
+            "auto",
+            "-abort_on",
+            "empty_output",
+            "-f",
+            "wav",
+        ]));
+        command.push(decoded.as_os_str().to_owned());
+        run(&self.ffmpeg, &command, &context, cancel)?;
+        Wave::from_decoded(path, decoded, cancel)
     }
 
     fn convert_wave(
@@ -204,7 +243,7 @@ impl Tools {
         }
         let mut command = ffmpeg_args();
         command.extend(args(&["-progress", "pipe:1", "-f", "wav", "-i"]));
-        command.push(wave.path.as_os_str().to_owned());
+        command.push(wave.input_path().as_os_str().to_owned());
         command.extend(args(&["-map", "0:a:0"]));
         if !filters.is_empty() {
             command.push("-af".into());
@@ -252,9 +291,9 @@ impl Tools {
         }
         let context = video_error(container);
         let source = self.probe(
-            &wave.path,
+            wave.input_path(),
             &["-f", "wav"],
-            "FFprobeで元のWAVを確認できません。",
+            "FFprobeで入力のPCMを確認できません。",
             cancel,
         )?;
         let conventional = matches!((wave.spec.channels, wave.spec.mask), (1, 4) | (2, 3));
@@ -264,7 +303,7 @@ impl Tools {
                 _ if conventional => true,
                 _ => channel_layout(stream).is_some(),
             })
-            .ok_or_else(|| Error::new("FFmpegが元のWAVのPCM仕様を正しく読み取れません。"))?;
+            .ok_or_else(|| Error::new("FFmpegが入力のPCM仕様を正しく読み取れません。"))?;
         let frames = (u128::from(wave.frames()) * 30).div_ceil(u128::from(wave.spec.rate));
         let repeats = i32::try_from(frames - 1)
             .map_err(|_| Error::new("音声が長すぎて静止画のフレーム数を指定できません。"))?;
@@ -285,7 +324,7 @@ impl Tools {
         ]));
         command.push(image.as_os_str().to_owned());
         command.extend(args(&["-f", "wav", "-i"]));
-        command.push(wave.path.as_os_str().to_owned());
+        command.push(wave.input_path().as_os_str().to_owned());
         command.extend(args(&[
             "-map",
             "0:v:0",
@@ -362,7 +401,7 @@ impl Tools {
         if !pcm_matches(wave, &scratch, cancel)? {
             return Err(Error {
                 message: context,
-                diagnostic: "取り出したPCMのサンプル列またはサンプル数が元のWAVと一致しません。"
+                diagnostic: "取り出したPCMのサンプル列またはサンプル数が入力のPCMと一致しません。"
                     .into(),
             });
         }

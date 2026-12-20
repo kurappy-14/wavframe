@@ -111,11 +111,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn png_and_jpeg_previews_fit_without_upscaling() {
+    fn supported_image_previews_fit_without_upscaling() {
         let folder = tempfile::tempdir().unwrap();
         for (name, size, expected) in [
             ("small.png", [32, 20], [32, 20]),
             ("large.jpg", [640, 320], [320, 160]),
+            ("wide.webp", [640, 240], [320, 120]),
         ] {
             let path = folder.path().join(name);
             image::RgbImage::from_pixel(size[0], size[1], image::Rgb([200, 50, 20]))

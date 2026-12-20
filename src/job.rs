@@ -131,8 +131,15 @@ pub fn is_wave(path: &Path) -> bool {
     has_extension(path, &["wav"])
 }
 
+pub const AUDIO_EXTENSIONS: &[&str] = &["wav", "mp3"];
+pub const IMAGE_EXTENSIONS: &[&str] = &["png", "jpg", "jpeg", "webp"];
+
+pub fn is_audio(path: &Path) -> bool {
+    has_extension(path, AUDIO_EXTENSIONS)
+}
+
 pub fn is_image(path: &Path) -> bool {
-    has_extension(path, &["png", "jpg", "jpeg"])
+    has_extension(path, IMAGE_EXTENSIONS)
 }
 
 fn has_extension(path: &Path, extensions: &[&str]) -> bool {
@@ -149,23 +156,29 @@ impl Request {
     pub fn validate(&self) -> Result<()> {
         match self.mode {
             Mode::Merge if self.waves.len() < 2 => {
-                return Err(Error::new("WAV連結にはWAVが2本以上必要です。"))
+                return Err(Error::new("WAV連結には音声ファイルが2本以上必要です。"))
             }
             Mode::Video if self.waves.len() != 1 => {
-                return Err(Error::new("動画作成にはWAVがちょうど1本必要です。"))
+                return Err(Error::new(
+                    "動画作成には音声ファイルがちょうど1本必要です。",
+                ))
             }
             Mode::Batch if self.waves.len() < 2 => {
-                return Err(Error::new("動画一括作成にはWAVが2本以上必要です。"))
+                return Err(Error::new(
+                    "動画一括作成には音声ファイルが2本以上必要です。",
+                ))
             }
             _ => {}
         }
         if self.mode.uses_image() && !self.image.as_ref().is_some_and(|path| is_image(path)) {
-            return Err(Error::new("動画を作るにはPNGまたはJPEG画像が1枚必要です。"));
+            return Err(Error::new(
+                "動画を作るにはPNG・JPEG・WebPのいずれかの画像が1枚必要です。",
+            ));
         }
         if self.folder.as_os_str().is_empty() {
             return Err(Error::new("出力フォルダを指定してください。"));
         }
-        if let Some(path) = self.waves.iter().find(|path| !is_wave(path)) {
+        if let Some(path) = self.waves.iter().find(|path| !is_audio(path)) {
             return Err(Error::new(format!(
                 "非対応の入力形式です：{}",
                 path.display()
@@ -246,7 +259,7 @@ fn run_inner(
             check_cancel(cancel)?;
             let output = request
                 .folder
-                .join(path.file_name().expect("WAV file name"))
+                .join(path.file_name().expect("audio file name"))
                 .with_extension(request.container.extension());
             let mut item_progress = |item_fraction| {
                 progress(Progress {
@@ -265,7 +278,11 @@ fn run_inner(
                 cancel,
             };
             if !item.run(report, decide, |staged| {
-                let wave = Wave::open(path, cancel)?;
+                let wave = if is_wave(path) {
+                    Wave::open(path, cancel)?
+                } else {
+                    tools.decode_mp3(path, &request.folder, cancel)?
+                };
                 tools.video(
                     &wave,
                     image,
@@ -284,6 +301,7 @@ fn run_inner(
         return Ok(());
     }
 
+    let mut tools = None;
     let mut waves = Vec::with_capacity(request.waves.len());
     for path in &request.waves {
         progress(Progress {
@@ -293,11 +311,22 @@ fn run_inner(
             item_fraction: 0.0,
             video_encoder: None,
         });
-        waves.push(Wave::open(path, cancel)?);
+        let wave = if is_wave(path) {
+            Wave::open(path, cancel)?
+        } else {
+            if tools.is_none() {
+                tools = Some(Tools::discover()?);
+            }
+            tools
+                .as_ref()
+                .expect("FFmpeg tools discovered")
+                .decode_mp3(path, &request.folder, cancel)?
+        };
+        waves.push(wave);
     }
     let target = wav::merge_spec(&waves)?;
     let needs_conversion = waves.iter().any(|wave| wave.spec != target);
-    let tools = if needs_conversion {
+    if needs_conversion {
         check_cancel(cancel)?;
         let question = Question::Convert {
             inputs: waves
@@ -310,10 +339,10 @@ fn run_inner(
             report.stopped = true;
             return Ok(());
         }
-        Some(Tools::discover()?)
-    } else {
-        None
-    };
+        if tools.is_none() {
+            tools = Some(Tools::discover()?);
+        }
+    }
     let item = Task {
         output: request.folder.join("merged.wav"),
         input: None,

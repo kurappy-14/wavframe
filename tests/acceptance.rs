@@ -298,17 +298,10 @@ fn command_output(command: &mut Command) -> Vec<u8> {
     result.stdout
 }
 
-fn image(path: &Path, width: usize, height: usize) {
-    let ppm = path.with_extension("ppm");
-    let mut data = format!("P6\n{width} {height}\n255\n").into_bytes();
-    data.extend([235, 42, 29].repeat(width * height));
-    fs::write(&ppm, data).unwrap();
-    command_output(
-        ffmpeg_args(&["-i"])
-            .arg(ppm)
-            .args(["-frames:v", "1", "-update", "1"])
-            .arg(path),
-    );
+fn image(path: &Path, width: u32, height: u32) {
+    image::RgbImage::from_pixel(width, height, image::Rgb([235, 42, 29]))
+        .save(path)
+        .unwrap();
 }
 
 #[test]
@@ -358,6 +351,94 @@ fn extract_pcm(path: &Path, bits: u16) -> Vec<u8> {
             .arg(path)
             .args(["-map", "0:a:0", "-c:a", &codec, "-f", "data", "-"]),
     )
+}
+
+fn mp3(path: &Path) {
+    command_output(
+        ffmpeg_args(&[
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:sample_rate=44100:duration=0.073",
+            "-c:a",
+            "libmp3lame",
+            "-f",
+            "mp3",
+        ])
+        .arg(path),
+    );
+}
+
+#[test]
+#[ignore = "FFmpeg with libmp3lame and FFprobe must be on PATH"]
+fn mp3_and_wav_merge_in_order_after_pcm_conversion() {
+    let root = fixture();
+    let compressed = root.path().join("先頭 音声.MP3");
+    let stereo = root.path().join("末尾 音声.wav");
+    let tail = [1, 2, 3, 4, 5, 6];
+    mp3(&compressed);
+    wave(&stereo, 44100, 24, 2, false, &tail);
+    let mono = extract_pcm(&compressed, 24);
+    let (samples, remainder) = mono.as_chunks::<3>();
+    assert!(!samples.is_empty() && remainder.is_empty());
+    let mut expected = Vec::new();
+    for sample in samples {
+        expected.extend_from_slice(sample);
+        expected.extend_from_slice(sample);
+    }
+    expected.extend(tail);
+
+    let req = request(Mode::Merge, vec![compressed.clone(), stereo], root.path());
+    let report = run(req, |question| {
+        let Question::Convert { inputs, output } = question else {
+            panic!("missing conversion confirmation");
+        };
+        assert_eq!(inputs[0].0, compressed);
+        assert!(inputs[0].1.contains("44100 Hz / 24 bit / モノラル"));
+        assert!(output.contains("44100 Hz / 24 bit / ステレオ"));
+        Decision::Approve
+    });
+    succeeded(&report, 1);
+    let output = fs::read(root.path().join("merged.wav")).unwrap();
+    assert_eq!(chunk(&output, b"data"), expected);
+    no_temps(root.path());
+}
+
+#[test]
+#[ignore = "FFmpeg with libmp3lame and libx264 and FFprobe must be on PATH"]
+fn mp3_video_and_batch_keep_decoded_pcm_and_reject_invalid_input() {
+    let root = fixture();
+    let compressed = root.path().join("音声.MP3");
+    let invalid = root.path().join("壊れた.mp3");
+    let picture = root.path().join("画像.webp");
+    mp3(&compressed);
+    fs::write(&invalid, b"not an MP3").unwrap();
+    image(&picture, 95, 53);
+    let pcm = extract_pcm(&compressed, 24);
+    assert!(!pcm.is_empty());
+    let frames = (pcm.len() as u64 / 3 * 30).div_ceil(44100);
+
+    let mut single = request(Mode::Video, vec![compressed.clone()], root.path());
+    single.image = Some(picture.clone());
+    let report = run(single, no_question);
+    succeeded(&report, 1);
+    assert_eq!(extract_pcm(&report.items[0].output, 24), pcm);
+    assert_eq!(video_frames(&report.items[0].output), frames);
+
+    let mut batch = request(Mode::Batch, vec![invalid.clone(), compressed], root.path());
+    batch.image = Some(picture);
+    batch.container = Container::Mkv;
+    let report = run(batch, no_question);
+    assert_eq!(report.items.len(), 2);
+    let Outcome::Failed(error) = &report.items[0].outcome else {
+        panic!("invalid MP3 should fail");
+    };
+    assert!(error.message.contains("壊れた.mp3"));
+    assert!(!invalid.with_extension("mkv").exists());
+    assert!(matches!(report.items[1].outcome, Outcome::Success));
+    assert_eq!(extract_pcm(&report.items[1].output, 24), pcm);
+    assert_eq!(video_frames(&report.items[1].output), frames);
+    no_temps(root.path());
 }
 
 fn video_frames(path: &Path) -> u64 {
@@ -486,7 +567,7 @@ fn alternative_video_encoders_keep_pcm_and_frame_count() {
 
 #[test]
 #[ignore = "FFmpeg and FFprobe with libx264 must be on PATH"]
-fn video_batch_preserves_16_and_24_bit_pcm_and_pads_png_and_jpeg() {
+fn video_batch_preserves_16_and_24_bit_pcm_and_pads_supported_images() {
     let root = fixture();
     let a = root.path().join("音声 16.wav");
     let b = root.path().join("音声 24.wav");
@@ -502,15 +583,12 @@ fn video_batch_preserves_16_and_24_bit_pcm_and_pads_png_and_jpeg() {
         .collect();
     wave(&a, 44100, 16, 1, false, &first);
     wave(&b, 48000, 24, 2, false, &second);
-    for (container, extension, small) in [
-        (Container::Mov, "mov", true),
-        (Container::Mkv, "mkv", false),
+    for (container, extension, filename, small) in [
+        (Container::Mov, "mov", "小 画像.png", true),
+        (Container::Mkv, "mkv", "大 画像.jpeg", false),
+        (Container::Mov, "mov", "小 画像.WEBP", true),
     ] {
-        let picture = root.path().join(if small {
-            "小 画像.png"
-        } else {
-            "大 画像.jpeg"
-        });
+        let picture = root.path().join(filename);
         if small {
             image(&picture, 95, 53);
         } else {
@@ -539,6 +617,8 @@ fn video_batch_preserves_16_and_24_bit_pcm_and_pads_png_and_jpeg() {
         assert_eq!(video_frames(&output_a), 2);
         assert_eq!(video_frames(&output_b), 2);
         check_picture(&output_a, small);
+        fs::remove_file(&output_a).unwrap();
+        fs::remove_file(&output_b).unwrap();
     }
     no_temps(root.path());
 }

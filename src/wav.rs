@@ -5,6 +5,7 @@ use std::fs::File;
 use std::io::{self, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
+use tempfile::TempPath;
 
 const PCM_GUID_TAIL: [u8; 14] = [0, 0, 0, 0, 0x10, 0, 0x80, 0, 0, 0xaa, 0, 0x38, 0x9b, 0x71];
 
@@ -101,6 +102,7 @@ pub(crate) struct Wave {
     pub spec: Spec,
     offset: u64,
     pub bytes: u64,
+    decoded: Option<TempPath>,
 }
 
 fn u16_at(b: &[u8], at: usize) -> u16 {
@@ -168,14 +170,27 @@ fn parse_spec(buffer: &[u8]) -> io::Result<Spec> {
 
 impl Wave {
     pub fn open(path: &Path, cancel: &AtomicBool) -> Result<Self> {
-        if !path.is_file() {
-            return Err(Error::new(format!(
-                "WAVを読み取れません：{}",
-                path.display()
-            )));
+        Self::read(path, None, cancel)
+    }
+
+    pub fn from_decoded(path: &Path, decoded: TempPath, cancel: &AtomicBool) -> Result<Self> {
+        Self::read(path, Some(decoded), cancel)
+    }
+
+    fn read(path: &Path, decoded: Option<TempPath>, cancel: &AtomicBool) -> Result<Self> {
+        let input = decoded.as_deref().unwrap_or(path);
+        let context = || {
+            let format = if decoded.is_some() {
+                "MP3のPCM"
+            } else {
+                "WAV"
+            };
+            format!("{format}を読み取れません：{}", path.display())
+        };
+        if !input.is_file() {
+            return Err(Error::new(context()));
         }
-        let context = || format!("WAVを読み取れません：{}", path.display());
-        let file = File::open(path).map_err(|e| Error::io(context(), e))?;
+        let file = File::open(input).map_err(|e| Error::io(context(), e))?;
         let (spec, offset, bytes) =
             Self::parse(BufReader::new(file), cancel).map_err(|e| Error {
                 message: format!("{}（{}）", context(), e),
@@ -186,7 +201,12 @@ impl Wave {
             spec,
             offset,
             bytes,
+            decoded,
         })
+    }
+
+    pub fn input_path(&self) -> &Path {
+        self.decoded.as_deref().unwrap_or(&self.path)
     }
 
     fn parse(mut file: BufReader<File>, cancel: &AtomicBool) -> io::Result<(Spec, u64, u64)> {
@@ -275,8 +295,8 @@ impl Wave {
     }
 
     pub fn samples(&self) -> Result<io::Take<BufReader<File>>> {
-        let mut file = File::open(&self.path)
-            .map_err(|e| Error::io(format!("WAVを開けません：{}", self.path.display()), e))?;
+        let mut file = File::open(self.input_path())
+            .map_err(|e| Error::io(format!("PCMを開けません：{}", self.path.display()), e))?;
         file.seek(SeekFrom::Start(self.offset))
             .map_err(|e| Error::io("WAVの音声部分を開けません。", e))?;
         Ok(BufReader::new(file).take(self.bytes))
